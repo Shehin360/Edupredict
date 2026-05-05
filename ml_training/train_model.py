@@ -1,6 +1,5 @@
 import pandas as pd
 import numpy as np
-from xgboost import XGBClassifier
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import (
     accuracy_score, 
@@ -12,11 +11,17 @@ from sklearn.metrics import (
     roc_auc_score,
     roc_curve
 )
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from xgboost import XGBClassifier
 import joblib
 import os
 import matplotlib.pyplot as plt
 import warnings
 warnings.filterwarnings('ignore')
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def plot_roc_curve(y_test, y_pred_proba, save_path='roc_curve.png'):
@@ -81,13 +86,21 @@ def plot_global_shap_importance(model, X_test, feature_columns):
         
         print("\n   Generating SHAP explanations...")
         
-        # Create explainer
-        explainer = shap.TreeExplainer(model)
-        shap_values = explainer.shap_values(X_test)
-        
+        # Create explainer.
+        if isinstance(model, VotingClassifier):
+            background = X_test.sample(min(len(X_test), 100), random_state=42)
+            explainer = shap.Explainer(lambda x: model.predict_proba(x)[:, 1], background)
+            explanation = explainer(X_test)
+            shap_values = explanation.values
+        else:
+            explainer = shap.TreeExplainer(model)
+            shap_values = explainer.shap_values(X_test)
+
         # Handle different SHAP output formats
         if isinstance(shap_values, list):
             shap_values = shap_values[1]  # Get values for positive class
+        elif hasattr(shap_values, 'shape') and len(shap_values.shape) == 3:
+            shap_values = shap_values[:, :, 1]
         
         # Bar plot
         plt.figure(figsize=(10, 6))
@@ -123,23 +136,37 @@ def create_sample_waterfall_plots(model, X_test, feature_columns):
         
         print("\n   Generating sample SHAP waterfall plots...")
         
-        # Create explainer
-        explainer = shap.TreeExplainer(model)
+        # Create explainer.
+        if isinstance(model, VotingClassifier):
+            background = X_test.sample(min(len(X_test), 100), random_state=42)
+            explainer = shap.Explainer(lambda x: model.predict_proba(x)[:, 1], background)
+        else:
+            explainer = shap.TreeExplainer(model)
         
         # Get SHAP values for first 3 test samples
         sample_indices = [0, 1, 2]
         
         for idx in sample_indices:
-            shap_values = explainer.shap_values(X_test.iloc[idx:idx+1])
-            
-            # Handle different SHAP output formats
-            if isinstance(shap_values, list):
-                shap_values = shap_values[1]  # Get values for positive class
+            if isinstance(model, VotingClassifier):
+                explanation = explainer(X_test.iloc[idx:idx+1])
+                values = explanation.values[0]
+                base_values = explanation.base_values[0]
+            else:
+                shap_values = explainer.shap_values(X_test.iloc[idx:idx+1])
+
+                # Handle different SHAP output formats
+                if isinstance(shap_values, list):
+                    shap_values = shap_values[1]  # Get values for positive class
+                if hasattr(shap_values, 'shape') and len(shap_values.shape) == 3:
+                    shap_values = shap_values[:, :, 1]
+
+                values = shap_values[0]
+                base_values = explainer.expected_value if not isinstance(explainer.expected_value, list) else explainer.expected_value[1]
             
             # Create explanation object
             explanation = shap.Explanation(
-                values=shap_values[0],
-                base_values=explainer.expected_value if not isinstance(explainer.expected_value, list) else explainer.expected_value[1],
+                values=values,
+                base_values=base_values,
                 data=X_test.iloc[idx].values,
                 feature_names=feature_columns
             )
@@ -160,9 +187,9 @@ def create_sample_waterfall_plots(model, X_test, feature_columns):
         print("\n   ⚠ SHAP not installed. Skipping waterfall plots.")
 
 
-def train_model(data_path=r"C:\Users\gayat\Documents\v 14 training\explainable-lms\ml_training\prepared_oulad_dataset.csv"):
+def train_model(data_path=os.path.join(BASE_DIR, 'prepared_oulad_dataset.csv')):
     """
-    Train XGBoost model for Pass/Fail prediction using OULAD data
+    Train a hybrid soft-voting model for Pass/Fail prediction using OULAD data
     """
     
     print("="*80)
@@ -170,7 +197,7 @@ def train_model(data_path=r"C:\Users\gayat\Documents\v 14 training\explainable-l
     print("="*80)
     print("\nDataset: Open University Learning Analytics Dataset (OULAD)")
     print("Task: Binary Classification (Pass vs Fail)")
-    print("Model: XGBoost Classifier with SHAP Explainability")
+    print("Model: Hybrid soft-voting ensemble with SHAP Explainability")
     
     # Load prepared data
     print("\n" + "="*80)
@@ -218,24 +245,36 @@ def train_model(data_path=r"C:\Users\gayat\Documents\v 14 training\explainable-l
     print(f"\n  Training pass rate: {y_train.mean()*100:.1f}%")
     print(f"  Test pass rate:     {y_test.mean()*100:.1f}%")
     
-    # Train XGBoost model
+    # Train hybrid model
     print("\n" + "="*80)
-    print("STEP 3: TRAINING XGBOOST MODEL")
+    print("STEP 3: TRAINING HYBRID MODEL")
     print("="*80)
     
     print("\n  Model Configuration:")
-    print("  - n_estimators: 100")
-    print("  - max_depth: 5")
-    print("  - learning_rate: 0.1")
-    print("  - random_state: 42")
+    print("  - DecisionTreeClassifier(max_depth=5, random_state=42)")
+    print("  - RandomForestClassifier(n_estimators=300, random_state=42)")
+    print("  - LogisticRegression(max_iter=1000)")
+    print("  - XGBClassifier(n_estimators=200, max_depth=5, learning_rate=0.1, random_state=42)")
+    print("  - Voting: soft")
     
-    model = XGBClassifier(
-        n_estimators=100,
+    dt = DecisionTreeClassifier(max_depth=5, random_state=42)
+    rf = RandomForestClassifier(n_estimators=300, random_state=42)
+    lr = LogisticRegression(max_iter=1000)
+    xgb = XGBClassifier(
+        n_estimators=200,
         max_depth=5,
         learning_rate=0.1,
         random_state=42,
-        eval_metric='logloss',
-        use_label_encoder=False
+        eval_metric='logloss'
+    )
+    model = VotingClassifier(
+        estimators=[
+            ('dt', dt),
+            ('rf', rf),
+            ('lr', lr),
+            ('xgb', xgb)
+        ],
+        voting='soft'
     )
     
     print("\n  Training model...")
@@ -309,12 +348,15 @@ def train_model(data_path=r"C:\Users\gayat\Documents\v 14 training\explainable-l
     print("="*80)
     print()
     
-    feature_importance = sorted(zip(feature_columns, model.feature_importances_), 
-                                 key=lambda x: x[1], reverse=True)
-    
-    for i, (feature, importance) in enumerate(feature_importance, 1):
-        bar = '█' * int(importance * 50)
-        print(f"  {i}. {feature:30s}: {importance:.4f} {bar}")
+    if hasattr(model, 'feature_importances_'):
+        feature_importance = sorted(zip(feature_columns, model.feature_importances_), 
+                                     key=lambda x: x[1], reverse=True)
+        
+        for i, (feature, importance) in enumerate(feature_importance, 1):
+            bar = '█' * int(importance * 50)
+            print(f"  {i}. {feature:30s}: {importance:.4f} {bar}")
+    else:
+        print("  Feature importance is derived from SHAP for the hybrid model.")
     
     # Create visualizations
     print("\n" + "="*80)
@@ -335,7 +377,8 @@ def train_model(data_path=r"C:\Users\gayat\Documents\v 14 training\explainable-l
     print("STEP 6: SAVING MODEL AND METRICS")
     print("="*80)
     
-    model_path = 'xgboost_model.pkl'
+    model_path = os.path.abspath(os.path.join(BASE_DIR, '..', 'backend', 'app', 'ml', 'hybrid_model.pkl'))
+    os.makedirs(os.path.dirname(model_path), exist_ok=True)
     joblib.dump(model, model_path)
     print(f"\n  ✓ Model saved: {model_path}")
     
@@ -347,7 +390,12 @@ def train_model(data_path=r"C:\Users\gayat\Documents\v 14 training\explainable-l
         'f1_score': float(f1),
         'roc_auc': float(roc_auc),
         'confusion_matrix': cm.tolist(),
-        'feature_importance': {feat: float(imp) for feat, imp in zip(feature_columns, model.feature_importances_)},
+        'feature_importance': {
+            feat: float(imp) for feat, imp in zip(
+                feature_columns,
+                getattr(model, 'feature_importances_', np.zeros(len(feature_columns)))
+            )
+        },
         'dataset_info': {
             'total_samples': int(len(df)),
             'train_samples': int(len(X_train)),
@@ -369,7 +417,7 @@ def train_model(data_path=r"C:\Users\gayat\Documents\v 14 training\explainable-l
     print("="*80)
     
     print("\n Files Generated:")
-    print("  ✓ xgboost_model.pkl - Trained model")
+    print("  ✓ backend/app/ml/hybrid_model.pkl - Trained model")
     print("  ✓ model_metrics.json - Performance metrics")
     print("  ✓ roc_curve.png - ROC curve visualization")
     print("  ✓ confusion_matrix.png - Confusion matrix heatmap")

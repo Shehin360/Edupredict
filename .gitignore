@@ -15,10 +15,22 @@ venv/
 # Jupyter Notebook checkpoints
 .ipynb_checkpoints/
 
-# Model files (optional - only if models are large)
+# Model files
 *.pkl
 *.joblib
 *.h5
+
+# Generated training artifacts
+*.png
+ml_training/*.png
+
+# Database files
+*.db
+backend/*.db
+backend/edupredict.db
+
+# Training datasets
+ml_training/*.csv
 
 # VS Code
 .vscode/

@@ -1,5 +1,6 @@
 import joblib
 import numpy as np
+import pandas as pd
 import shap
 from typing import List, Dict
 from app.models.models import Enrollment, ShapValue, Recommendation
@@ -8,7 +9,7 @@ from datetime import datetime
 import os
 
 class MLService:
-    def __init__(self, model_path='app/ml/xgboost_model.pkl'):
+    def __init__(self, model_path='app/ml/hybrid_model.pkl'):
         """Initialize ML service with trained model"""
         if not os.path.exists(model_path):
             raise FileNotFoundError(
@@ -41,14 +42,14 @@ class MLService:
         Returns:
             Dictionary with prediction, probability, and SHAP values
         """
-        # Prepare features in correct order
-        features = np.array([[
-            enrollment_data.get('avg_assignment_score', 0),
-            enrollment_data.get('course_progress', 0),      # Includes video completion
-            enrollment_data.get('course_views', 0),         # Includes videos watched
-            enrollment_data.get('resource_clicks', 0),
-            #enrollment_data.get('engagement_frequency', 0)
-        ]])
+        # Prepare features as DataFrame so sklearn models that were trained
+        # with feature names can be called without warnings.
+        features = pd.DataFrame([{
+            'avg_assignment_score': enrollment_data.get('avg_assignment_score', 0),
+            'course_progress': enrollment_data.get('course_progress', 0),
+            'course_views': enrollment_data.get('course_views', 0),
+            'resource_clicks': enrollment_data.get('resource_clicks', 0),
+        }], columns=self.feature_names)
         
         # Make prediction
         prediction = self.model.predict(features)[0]
@@ -77,23 +78,14 @@ class MLService:
         Returns:
             List of dictionaries with feature names and SHAP values
         """
-        # Create SHAP explainer
-        explainer = shap.TreeExplainer(self.model)
-        
-        # Calculate SHAP values
-        shap_values = explainer.shap_values(features)
-        
-        # For binary classification, shap_values might be 2D or 3D
-        # We want the SHAP values for the positive class (Pass = 1)
-        if len(shap_values.shape) == 3:
-            shap_values = shap_values[:, :, 1]  # Select positive class
+        shap_values = self._compute_shap_values(features)
         
         # Create list of feature importances
         feature_importance = []
         for i, feature_name in enumerate(self.feature_names):
             feature_importance.append({
                 'feature': feature_name,
-                'value': float(features[0][i]),
+                'value': float(features.iloc[0][feature_name]),
                 'shap_value': float(shap_values[0][i])
             })
         
@@ -101,6 +93,37 @@ class MLService:
         feature_importance.sort(key=lambda x: abs(x['shap_value']), reverse=True)
         
         return feature_importance
+
+    def _compute_shap_values(self, features: pd.DataFrame) -> np.ndarray:
+        """Compute SHAP values with a robust fallback for non-tree models."""
+        try:
+            # Fast path for tree-compatible models (XGBoost, tree ensembles).
+            explainer = shap.TreeExplainer(self.model)
+            shap_values = explainer.shap_values(features)
+
+            # For binary classification, SHAP may return (n, f, 2).
+            if hasattr(shap_values, 'shape') and len(shap_values.shape) == 3:
+                shap_values = shap_values[:, :, 1]
+
+            return np.array(shap_values)
+        except Exception:
+            # Fallback for models unsupported by TreeExplainer (e.g. VotingClassifier).
+            background = pd.DataFrame(
+                [
+                    {'avg_assignment_score': 50.0, 'course_progress': 50.0, 'course_views': 5.0, 'resource_clicks': 10.0},
+                    {'avg_assignment_score': 0.0, 'course_progress': 0.0, 'course_views': 0.0, 'resource_clicks': 0.0},
+                    {'avg_assignment_score': 100.0, 'course_progress': 100.0, 'course_views': 10.0, 'resource_clicks': 20.0},
+                ],
+                columns=self.feature_names,
+            )
+
+            # Explain probability of the positive class (Pass = 1).
+            explainer = shap.Explainer(
+                lambda x: self.model.predict_proba(x)[:, 1],
+                background,
+            )
+            explanation = explainer(features)
+            return np.array(explanation.values)
     
     def generate_recommendations(
         self, 
